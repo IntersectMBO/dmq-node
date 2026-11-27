@@ -1,6 +1,6 @@
 cabal-version: 3.4
 name: dmq-node
-version: 0.7.2.2
+version: 0.8.0.0
 synopsis: Decentralised Message Queue Node
 description:
   Decentralised Message Queue Node based on Cardano Diffusion
@@ -133,7 +133,7 @@ library
     mmap,
     mtl,
     network ^>=3.2.7,
-    network-mux ^>=1.1,
+    network-mux ^>=1.2,
     nothunks,
     optparse-applicative >=0.18 && <0.20,
     ouroboros-consensus:{ouroboros-consensus, cardano, diffusion} ^>=5.5,
