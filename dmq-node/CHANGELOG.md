@@ -1,7 +1,6 @@
 # dmq-node changelog
 
 <!-- scriv-insert-here -->
-
 <a id='changelog-0.7.2.1'></a>
 ## 0.7.2.1 -- 2026-10-12
 
