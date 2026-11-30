@@ -332,7 +332,8 @@ sigSubmissionInbound
       CollectSigs requested sigs -> do
         let received       = Map.fromList [ (txId sig, sig) | sig <- sigs ]
             wrongSizedSigs = collectWrongSizedSigs requested received
-        unless (Map.keysSet received `Set.isSubsetOf` Map.keysSet requested) $
+        unless (Map.keysSet received `Set.isSubsetOf` Map.keysSet requested
+                && Map.size received == length sigs) $
           throwIO ProtocolErrorSigNotRequested
         traceWith tracer $ TraceTxSubmissionCollected (txId <$> sigs)
         unless (null wrongSizedSigs) $ do
