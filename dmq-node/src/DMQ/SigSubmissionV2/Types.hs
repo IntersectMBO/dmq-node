@@ -5,6 +5,7 @@ module DMQ.SigSubmissionV2.Types (SigSubmissionProtocolError (..)) where
 import Control.Exception (Exception)
 import Control.Monad.Class.MonadThrow (Exception (..))
 
+import DMQ.Policy (maxSigSize)
 import DMQ.Protocol.SigSubmissionV2.Type
 
 data SigSubmissionProtocolError =
@@ -16,6 +17,7 @@ data SigSubmissionProtocolError =
      | ProtocolErrorRequestedUnavailableSig
      | ProtocolErrorSigIdsNotRequested
      | ProtocolErrorSigNotRequested
+     | forall sigId. Show sigId => ProtocolErrorSigSizeTooLarge [(sigId, SizeInBytes)]
      | forall sigId. Show sigId => ProtocolErrorDuplicateRequest [sigId]
      | forall sigId. Show sigId => ProtocolErrorDuplicateSigIds [sigId]
 
@@ -50,6 +52,10 @@ instance Exception SigSubmissionProtocolError where
 
   displayException ProtocolErrorSigNotRequested =
       "The peer replied with a transaction we did not ask for."
+
+  displayException (ProtocolErrorSigSizeTooLarge sigIds) =
+      "The peer advertised oversized signatures " ++ show sigIds
+   ++ " (maximum " ++ show maxSigSize ++ " bytes)."
 
   displayException (ProtocolErrorDuplicateRequest sigIds) =
       "The peer requested the same sigs twice: " ++ show sigIds

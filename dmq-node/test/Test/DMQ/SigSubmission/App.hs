@@ -25,65 +25,183 @@ import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI
 import Control.Monad.IOSim
-import Control.Tracer (Tracer (..), contramap, mkTracer, traceWith)
+import Control.Tracer
 
 import Data.ByteString.Lazy qualified as BSL
+import Data.Either (lefts)
 import Data.Foldable (traverse_)
 import Data.Foldable qualified as Foldable
 import Data.Function (on)
 import Data.Functor.Identity (runIdentity)
 import Data.List (nubBy)
 import Data.List qualified as List
+import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (fromMaybe)
 import Data.Set qualified as Set
 import Data.Typeable (Typeable)
+import System.Random (mkStdGen)
 
 import Ouroboros.Network.Channel
 import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
 import Ouroboros.Network.Driver
-import Ouroboros.Network.Protocol.TxSubmission2.Type (NumTxIdsToReq (..))
+import Ouroboros.Network.Hashable (Hashable)
+import Ouroboros.Network.Protocol.TxSubmission2.Type (NumTxIdsToAck (..))
 import Ouroboros.Network.TxSubmission.Inbound.V2
 
 import DMQ.Diffusion.PeerSelection.PeerMetric (PeerMetricState (..),
            TraceLabelPeer (..), announcinessImpl, peerMetricVar)
 import DMQ.Diffusion.PeerSelection.PeerMetric qualified as PeerMetric
+import DMQ.Policy qualified as Policy
 import DMQ.Protocol.SigSubmissionV2.Codec (byteLimitsSigSubmissionV2,
            timeLimitsSigSubmissionV2)
 import DMQ.Protocol.SigSubmissionV2.Inbound
-           (sigSubmissionV2InboundPeerPipelined)
 import DMQ.Protocol.SigSubmissionV2.Outbound (sigSubmissionV2OutboundPeer)
 import DMQ.Protocol.SigSubmissionV2.Type (NumIdsAck (..), SigSubmissionV2)
 import DMQ.SigSubmissionV2.Inbound (sigSubmissionInbound)
 import DMQ.SigSubmissionV2.Outbound (sigSubmissionOutbound)
+import DMQ.SigSubmissionV2.Types
 
 import Test.DMQ.PeerSelection.PeerMetric ()
 import Test.DMQ.SigSubmission.Types
 
 import Test.Ouroboros.Network.Data.Signal ()
+import Test.Ouroboros.Network.PeerSelection.Instances
 import Test.Ouroboros.Network.TxSubmission.Types
 import Test.Ouroboros.Network.Utils hiding (debugTracer)
 
-import Test.QuickCheck
-import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.QuickCheck (testProperty)
+import Test.Tasty
+import Test.Tasty.QuickCheck
 
 
 tests :: TestTree
 tests = testGroup "Test.DMQ.SigSubmissionV2.App"
   [ testProperty "sigSubmissionV2"        prop_sigSubmissionV2
   , testProperty "sigSubmissionV2_metric" prop_sigSubmissionV2_metric
+  , testProperty "advertised signature size limit" prop_advertisedSigSize
+  , testProperty "idle peer reuses its timer until the deadline changes" prop_parkTimer
   ]
+
+
+prop_advertisedSigSize :: TestSeed -> Property
+prop_advertisedSigSize seed = once $ case runSimOrThrow (sigSubmissionSimulation seed st) of
+    (received, _, [err])
+      | Just (ProtocolErrorSigSizeTooLarge oversized) <- fromException err ->
+          conjoin [received === [atLimit], map snd oversized === [aboveLimit]]
+    (_, _, errs) ->
+      counterexample ("Expected one oversized signature error, got " ++ show errs) False
+  where
+    aboveLimit = Policy.maxSigSize + 1
+    atLimit = Tx 1 Policy.maxSigSize Policy.maxSigSize True Nothing
+    oversizedSig = Tx 2 Policy.maxSigSize aboveLimit True Nothing
+    st = SigSubmissionState
+           (Map.fromList [(1, ([atLimit], Nothing, Nothing)),
+                          (2, ([oversizedSig], Nothing, Nothing))])
+           Policy.sigDecisionPolicy Policy.sigSubmissionConfig
+
+
+data ParkTimerEvent = TimerArmedUntil Time
+                    | TimerCancelledAt Time
+                    | TimerFiredAt Time
+  deriving (Eq, Show)
+
+-- | Each pair gives an optional deadline and a cancellation time, in seconds
+-- from the start of that interval. The last cancellation terminates the peer.
+prop_parkTimer :: TestSeed
+               -> NonEmptyList (Maybe (Positive Int), Positive Int)
+               -> Property
+prop_parkTimer (TestSeed seed) (NonEmpty requests) =
+    counterexample ("(deadline, cancellation) schedule " ++ show intervals) $
+      checkTimers [] (runSimTrace sim)
+  where
+    intervals :: [(Maybe Time, Time)]
+    intervals = snd (List.mapAccumL absoluteTimes (Time 0) requests)
+    absoluteTimes start (deadline, cancellation) =
+      let at (Positive seconds) = fromIntegral seconds `addTime` start
+          cancelAt = at cancellation
+      in  (cancelAt, (at <$> deadline, cancelAt))
+
+    -- Consecutive requests for the same deadline share one timer.
+    expected = concat
+      [ [ TimerArmedUntil deadline
+        , if cancellation < deadline then TimerCancelledAt cancellation
+                                     else TimerFiredAt deadline
+        ]
+      | timer <- NonEmpty.groupBy ((==) `on` fst) intervals
+      , (Just deadline, cancellation) <- [NonEmpty.last timer]
+      ]
+
+    checkTimers :: [ParkTimerEvent] -> SimTrace () -> Property
+    checkTimers observed (SimTrace at _ _ event rest) =
+      case event of
+        EventTimerCreated _ _ expiry -> checkTimers (TimerArmedUntil expiry : observed) rest
+        EventTimerCancelled {}       -> checkTimers (TimerCancelledAt at : observed) rest
+        EventTimerFired {}           -> checkTimers (TimerFiredAt at : observed) rest
+        _                            -> checkTimers observed rest
+    checkTimers observed end = case traceResult True end of
+      Left err -> counterexample (show err) False
+      Right () -> reverse observed === expected
+
+    sim :: IOSim s ()
+    sim = do
+      -- The test thread publishes an absolute deadline and bumps the counter
+      -- to wake the inbound peer. With no deadline, the peer parks without a timer.
+      schedule <- newTVarIO (0, Nothing)
+      control <- newTVarIO Continue
+      mempool <- emptyMempool
+      duplicates <- LazySTM.newTVarIO []
+      shared <- newSharedTxStateVar emptySharedTxState
+      registry <- newPeerTxRegistry (mkStdGen seed) (pure (const False))
+      counters <- newTxSubmissionCountersVar mempty
+      withPeer Policy.sigDecisionPolicy Policy.sigSubmissionConfig
+               (getMempoolReader mempool) shared registry counters (0 :: Int) $
+        \(api :: PeerTxAPI (IOSim s) TxId (Tx TxId)) -> do
+        let wake deadline =
+              atomically $ modifyTVar schedule $ \(seen, _) -> (seen + 1, deadline)
+
+            runInterval (deadline, cancellation) = do
+              now <- getMonotonicTime
+              let half = (cancellation `diffTime` now) / 2
+              wake deadline
+              threadDelay half
+              -- Revisit the same deadline halfway through the interval.
+              -- A timer still pending at this wake should stay armed.
+              wake deadline
+              threadDelay half
+
+            -- Give the inbound loop the remaining delay each time it parks.
+            -- The counter controls when it rechecks the deadline. Its timer
+            -- can fire in IOSim while the peer is still parked.
+            parked = api {
+                runNextPeerAction = \now _ st -> do
+                  (seen, deadline) <- readTVarIO schedule
+                  pure (ResolvedDoNothing ((`diffTime` now) <$> deadline) WakeCounter seen, st)
+              , awaitPark = \_ seen _ _ -> do
+                  (current, _) <- readTVar schedule
+                  check (current /= seen)
+              }
+            SigSubmissionInboundPipelined start =
+              sigSubmissionInbound nullTracer Policy.sigDecisionPolicy
+                (getMempoolWriter duplicates mempool) getTxSize
+                parked PeerMetric.nullMetrics (readTVar control)
+        withAsync start $ \peer -> do
+          traverse_ runInterval intervals
+          -- Terminate ends the final interval. Before returning SendMsgDone,
+          -- the peer must cancel any timer that is still pending.
+          atomically $ writeTVar control Terminate
+          wait peer >>= \case
+            SendMsgDone finish -> finish
+            _ -> fail "expected the parked peer to terminate"
 
 
 -- | Tests overall sig submission semantics.
 -- This property test is the same as for tx submission v1. We need this to know
 -- we didn't regress.
 --
-prop_sigSubmissionV2 :: SigSubmissionState -> Property
-prop_sigSubmissionV2 st@(SigSubmissionState peers _) =
-    let tr = runSimTrace (sigSubmissionSimulation st)
+prop_sigSubmissionV2 :: TestSeed -> SigSubmissionState -> Property
+prop_sigSubmissionV2 seed st@SigSubmissionState { peerMap = peers } =
+    let tr = runSimTrace (sigSubmissionSimulation seed st)
         numPeersWithWronglySizedSig :: Int
         numPeersWithWronglySizedSig =
           foldr
@@ -108,7 +226,7 @@ prop_sigSubmissionV2 st@(SigSubmissionState peers _) =
              counterexample (show e)
            . counterexample (ppTrace tr)
            $ False
-         Right (inmp, outmps) ->
+         Right (inmp, outmps, _) ->
              counterexample (ppTrace tr)
            $ conjoin (validate inmp `map` outmps)
   where
@@ -164,10 +282,12 @@ prop_sigSubmissionV2 st@(SigSubmissionState peers _) =
            property True
 
 
-sigSubmissionSimulation :: forall s . SigSubmissionState
-                        -> IOSim s ([Tx TxId], [[Tx TxId]])
-                        -- ^ inbound & outbound mempools
-sigSubmissionSimulation (SigSubmissionState state sigDecisionPolicy) = do
+sigSubmissionSimulation :: forall s.
+                           TestSeed
+                        -> SigSubmissionState
+                        -> IOSim s ([Tx TxId], [[Tx TxId]], [SomeException])
+                        -- ^ inbound and outbound mempools and inbound peer failures
+sigSubmissionSimulation seed (SigSubmissionState state sigDecisionPolicy sigConfig) = do
   state' <- traverse (\(sigs, mbOutDelay, mbInDelay) -> do
                       let mbOutDelayTime = getSmallDelay . getPositive <$> mbOutDelay
                           mbInDelayTime  = getSmallDelay . getPositive <$> mbInDelay
@@ -205,7 +325,7 @@ sigSubmissionSimulation (SigSubmissionState state sigDecisionPolicy) = do
     ) \_ -> do
       let tracer :: forall a. (Show a, Typeable a) => Tracer (IOSim s) a
           tracer = dynamicTracer <> sayTracer
-      runSigSubmissionV2 tracer tracer state'' sigDecisionPolicy
+      runSigSubmissionV2 tracer tracer seed state'' sigDecisionPolicy sigConfig
 
 
 filterValidSigs :: [Tx TxId] -> [Tx TxId]
@@ -251,21 +371,24 @@ runSigSubmissionV2
      , MonadTraceSTM    m
      , Show peeraddr
      , Ord peeraddr
+     , Hashable peeraddr
      , Typeable peeraddr
 
      , sigid ~ Int
      )
   => Tracer m (String, TraceSendRecv (SigSubmissionV2 sigid (Tx sigid)))
   -> Tracer m (TraceTxLogic peeraddr sigid (Tx sigid))
+  -> TestSeed
   -> Map peeraddr ( [Tx sigid]
                   , ControlMessageSTM m
                   , Maybe DiffTime
                   , Maybe DiffTime
                   )
   -> TxDecisionPolicy
-  -> m ([Tx sigid], [[Tx sigid]])
-  -- ^ inbound and outbound mempools
-runSigSubmissionV2 tracer tracerSigLogic st0 sigDecisionPolicy = do
+  -> TxSubmissionConfig
+  -> m ([Tx sigid], [[Tx sigid]], [SomeException])
+  -- ^ inbound and outbound mempools and inbound peer failures
+runSigSubmissionV2 tracer tracerSigLogic (TestSeed seed) st0 sigDecisionPolicy sigConfig = do
     st <- traverse (\(b, c, d, e) -> do
         mempool <- newMempool b
         (outChannel, inChannel) <- createConnectedChannels
@@ -275,17 +398,17 @@ runSigSubmissionV2 tracer tracerSigLogic st0 sigDecisionPolicy = do
     sharedSigStateVar <- newSharedTxStateVar emptySharedTxState
     traceTVarIO sharedSigStateVar \_ -> return . TraceDynamic . SigStateTrace
     labelTVarIO sharedSigStateVar "shared-sig-state"
-    sigPeerRegistry <- newPeerTxRegistry
+    sigPeerRegistry <- newPeerTxRegistry (mkStdGen seed) (pure (const False))
     sigCountersVar <- newTxSubmissionCountersVar mempty
     duplicateSigsVar <- LazySTM.newTVarIO []
 
-    withAsync (txCountersThreadV2 sigDecisionPolicy sayTracer tracerSigLogic
+    withAsync (txCountersThreadV2 sigDecisionPolicy sigConfig sayTracer tracerSigLogic
                                   sigCountersVar sharedSigStateVar sigPeerRegistry) $ \a -> do
       let outbounds = (\(addr, (mempool, _, outDelay, _, outChannel, _)) -> do
                       labelThisThread ("outbound-" ++ show addr)
                       let outbound = sigSubmissionOutbound
                                        (mkTracer $ say . show)
-                                       (NumIdsAck $ getNumTxIdsToReq $ maxUnacknowledgedTxIds sigDecisionPolicy)
+                                       (NumIdsAck $ getNumTxIdsToAck $ maxNumUnacknowledgedTxIds sigConfig)
                                        (getMempoolReader mempool)
                                        (maxBound :: TestVersion)
                       runPeerWithLimits
@@ -300,7 +423,7 @@ runSigSubmissionV2 tracer tracerSigLogic st0 sigDecisionPolicy = do
 
       let inbounds = (\(addr, (_, ctrlMsgSTM, _, inDelay, _, inChannel)) -> do
                        labelThisThread ("inbound-" ++ show addr)
-                       withPeer sigDecisionPolicy
+                       withPeer sigDecisionPolicy sigConfig
                                 (getMempoolReader inboundMempool)
                                 sharedSigStateVar
                                 sigPeerRegistry
@@ -325,7 +448,7 @@ runSigSubmissionV2 tracer tracerSigLogic st0 sigDecisionPolicy = do
 
       -- Run servers
       withAsyncAll (inbounds `zip` outbounds) $ \as -> do
-        _ <- waitAllInbounds as
+        results <- waitAllInbounds as
         -- cancel decision logic thread
         cancel a
 
@@ -333,7 +456,7 @@ runSigSubmissionV2 tracer tracerSigLogic st0 sigDecisionPolicy = do
         let outmp = map (\(sigs, _, _, _) -> sigs)
                   $ Map.elems st0
 
-        return (inmp, outmp)
+        return (inmp, outmp, lefts results)
   where
     waitAllInbounds :: [(Async m x, Async m x)] -> m [Either SomeException x]
     waitAllInbounds [] = return []
@@ -401,10 +524,11 @@ data SimTraceEvent
 
 sigSubmissionSimulationWithMetric
   :: forall s.
-     PeerMetric.PeerMetricConfiguration
+     TestSeed
+  -> PeerMetric.PeerMetricConfiguration
   -> SigSubmissionState
   -> IOSim s ([Tx TxId], [[Tx TxId]])
-sigSubmissionSimulationWithMetric config (SigSubmissionState state sigDecisionPolicy) = do
+sigSubmissionSimulationWithMetric seed config (SigSubmissionState state sigDecisionPolicy sigConfig) = do
   state' <- traverse (\(sigs, mbOutDelay, mbInDelay) -> do
                        let mbOutDelayTime = getSmallDelay . getPositive <$> mbOutDelay
                            mbInDelayTime  = getSmallDelay . getPositive <$> mbInDelay
@@ -442,7 +566,7 @@ sigSubmissionSimulationWithMetric config (SigSubmissionState state sigDecisionPo
     ) \_ -> do
       let tracer :: forall a. (Show a, Typeable a) => Tracer (IOSim s) a
           tracer = dynamicTracer <> sayTracer
-      runSigSubmissionV2WithMetric tracer tracer config state'' sigDecisionPolicy
+      runSigSubmissionV2WithMetric tracer tracer seed config state'' sigDecisionPolicy sigConfig
 
 
 -- | Variant of 'runSigSubmissionV2' that wires a real 'PeerMetric' into each
@@ -459,6 +583,7 @@ runSigSubmissionV2WithMetric
   :: forall s.
      Tracer (IOSim s) (String, TraceSendRecv (SigSubmissionV2 TxId (Tx TxId)))
   -> Tracer (IOSim s) (TraceTxLogic SimPeerAddr TxId (Tx TxId))
+  -> TestSeed
   -> PeerMetric.PeerMetricConfiguration
   -> Map SimPeerAddr ( [Tx TxId]
                      , ControlMessageSTM (IOSim s)
@@ -466,8 +591,9 @@ runSigSubmissionV2WithMetric
                      , Maybe DiffTime
                      )
   -> TxDecisionPolicy
+  -> TxSubmissionConfig
   -> IOSim s ([Tx TxId], [[Tx TxId]])
-runSigSubmissionV2WithMetric tracer tracerSigLogic config st0 sigDecisionPolicy = do
+runSigSubmissionV2WithMetric tracer tracerSigLogic (TestSeed seed) config st0 sigDecisionPolicy sigConfig = do
     st <- traverse (\(b, c, d, e) -> do
         mempool <- newMempool b
         (outChannel, inChannel) <- createConnectedChannels
@@ -477,7 +603,7 @@ runSigSubmissionV2WithMetric tracer tracerSigLogic config st0 sigDecisionPolicy 
     sharedSigStateVar <- newSharedTxStateVar emptySharedTxState
     traceTVarIO sharedSigStateVar \_ -> return . TraceDynamic . SigStateTrace
     labelTVarIO sharedSigStateVar "shared-sig-state"
-    sigPeerRegistry <- newPeerTxRegistry
+    sigPeerRegistry <- newPeerTxRegistry (mkStdGen seed) (pure (const False))
     sigCountersVar <- newTxSubmissionCountersVar mempty
     duplicateSigsVar <- LazySTM.newTVarIO []
 
@@ -488,13 +614,13 @@ runSigSubmissionV2WithMetric tracer tracerSigLogic config st0 sigDecisionPolicy 
                -> DontTrace
         _      -> TraceValue (Just (SimMetricSnapshot new)) (Just $ show new)
 
-    withAsync (txCountersThreadV2 sigDecisionPolicy sayTracer tracerSigLogic
+    withAsync (txCountersThreadV2 sigDecisionPolicy sigConfig sayTracer tracerSigLogic
                                   sigCountersVar sharedSigStateVar sigPeerRegistry) $ \a -> do
       let outbounds = (\(addr, (mempool, _, outDelay, _, outChannel, _)) -> do
                       labelThisThread ("outbound-" ++ show addr)
                       let outbound = sigSubmissionOutbound
                                        (mkTracer $ say . show)
-                                       (NumIdsAck $ getNumTxIdsToReq $ maxUnacknowledgedTxIds sigDecisionPolicy)
+                                       (NumIdsAck $ getNumTxIdsToAck $ maxNumUnacknowledgedTxIds sigConfig)
                                        (getMempoolReader mempool)
                                        (maxBound :: TestVersion)
                       runPeerWithLimits
@@ -509,7 +635,7 @@ runSigSubmissionV2WithMetric tracer tracerSigLogic config st0 sigDecisionPolicy 
 
       let inbounds = (\(addr, (_, ctrlMsgSTM, _, inDelay, _, inChannel)) -> do
                        labelThisThread ("inbound-" ++ show addr)
-                       withPeer sigDecisionPolicy
+                       withPeer sigDecisionPolicy sigConfig
                                 (getMempoolReader inboundMempool)
                                 sharedSigStateVar
                                 sigPeerRegistry
@@ -586,11 +712,12 @@ runSigSubmissionV2WithMetric tracer tracerSigLogic config st0 sigDecisionPolicy 
 -- | Checks that on every 'SimMetricSnapshot' in the merged trace the actual
 -- 'announcinessImpl' agrees with the pure model rebuilt from
 -- 'SimAnnouncedEvent' and 'SimAppEvent' events seen so far.
-prop_sigSubmissionV2_metric :: PeerMetric.PeerMetricConfiguration
+prop_sigSubmissionV2_metric :: TestSeed
+                            -> PeerMetric.PeerMetricConfiguration
                             -> SigSubmissionState
                             -> Property
-prop_sigSubmissionV2_metric config st@(SigSubmissionState peers _) =
-    let tr = runSimTrace (sigSubmissionSimulationWithMetric config st)
+prop_sigSubmissionV2_metric seed config st@SigSubmissionState { peerMap = peers } =
+    let tr = runSimTrace (sigSubmissionSimulationWithMetric seed config st)
     in  label ("number of peers: " ++ renderRanges 3 (Map.size peers))
       $ counterexample (ppTrace tr)
       $ case traceResult True tr of
