@@ -65,8 +65,8 @@ import DMQ.NodeToNode.Version
 import DMQ.Policy qualified as Policy
 import DMQ.Protocol.SigSubmission.Codec (byteLimitsSigSubmission,
            codecSigSubmission, timeLimitsSigSubmission)
-import DMQ.Protocol.SigSubmission.Type (NumTxIdsToAck (..), NumTxIdsToReq (..),
-           SigSubmission, SigValidationError)
+import DMQ.Protocol.SigSubmission.Type (NumTxIdsToAck (..), SigSubmission,
+           SigValidationError)
 import DMQ.Protocol.SigSubmissionV2.Codec
 import DMQ.Protocol.SigSubmissionV2.Inbound
            (sigSubmissionV2InboundPeerPipelined)
@@ -227,7 +227,7 @@ ntnApps
     , peerSharingTimeLimits
     , peerSharingSizeLimits
     }
-    sigDecisionPolicy@TxDecisionPolicy { maxUnacknowledgedTxIds }
+    sigDecisionPolicy
     =
     Apps {
       aSigSubmissionV1Client
@@ -242,6 +242,7 @@ ntnApps
   where
     I minSigDelay = dmqcMinSigDelay config
     poolKey = hashVerKeyDSIGN @(DSIGN crypto) @ADDRHASH . getSigColdKey . sigColdKey
+    maxUnacked = maxNumUnacknowledgedTxIds Policy.sigSubmissionConfig
 
     aSigSubmissionV2Client
       :: NodeToNodeVersion
@@ -261,6 +262,7 @@ ntnApps
         in
         withPeer
           sigDecisionPolicy
+          Policy.sigSubmissionConfig
           mempoolReader
           sigSharedTxStateVar
           sigPeerRegistry
@@ -305,7 +307,7 @@ ntnApps
         channel
         $ SigSubmission.outboundV1 minSigDelay poolKey
             (Mx.WithBearer connId >$< sigSubmissionOutboundV1Tracer)
-            (NumTxIdsToAck . getNumTxIdsToReq $ maxUnacknowledgedTxIds)
+            maxUnacked
             mempoolReader
             controlMessage
 
@@ -324,7 +326,7 @@ ntnApps
          channel
          $ SigSubmission.outboundV2 version minSigDelay poolKey
              (Mx.WithBearer connId >$< sigSubmissionOutboundV2Tracer)
-             (NumIdsAck . getNumTxIdsToReq $ maxUnacknowledgedTxIds)
+             (NumIdsAck (getNumTxIdsToAck maxUnacked))
              mempoolReader
 
     aSigSubmissionV1Server
@@ -335,6 +337,7 @@ ntnApps
     aSigSubmissionV1Server _version ResponderContext { rcConnectionId = connId } channel =
       withPeer
           sigDecisionPolicy
+          Policy.sigSubmissionConfig
           mempoolReader
           sigSharedTxStateVar
           sigPeerRegistry

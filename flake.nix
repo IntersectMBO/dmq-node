@@ -7,7 +7,7 @@
       "https://cache.zw3rk.com"
     ];
     extra-trusted-public-keys = [
-      "hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ="
+      "cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA="
       "loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk="
     ];
     allow-import-from-derivation = true;
@@ -16,20 +16,19 @@
 
   inputs = {
     haskell-nix = {
-      url = "github:input-output-hk/haskell.nix/77645ec92f1d019695f8bf291852a5c617138e3f";
-      # url = "github:input-output-hk/haskell.nix";
+      url = "github:ican-group/haskell.nix/dce9fb235b635754403e624fe1cbadc57200f3b2";
       inputs.hackage.follows = "hackage";
     };
 
     nixpkgs.follows = "haskell-nix/nixpkgs-unstable";
 
     hackage = {
-      url = "github:input-output-hk/hackage.nix";
+      url = "github:ican-group/hackage.nix";
       flake = false;
     };
 
     CHaP = {
-      url = "github:IntersectMBO/cardano-haskell-packages?ref=repo";
+      url = "github:IntersectMBO/cardano-haskell-packages?ref=index-only";
       flake = false;
     };
 

@@ -20,6 +20,7 @@ import Control.Monad.Class.MonadTimer.SI
 import "contra-tracer" Control.Tracer (nullTracer)
 
 import Data.Function (on)
+import Data.Hashable (Hashable)
 import Data.Map.Strict qualified as Map
 import Data.Proxy
 import Data.Sequence (Seq)
@@ -47,8 +48,8 @@ import Ouroboros.Network.ConnectionManager.Types (DataFlow (..))
 import Ouroboros.Network.Handshake.Queryable (Queryable (..))
 import Ouroboros.Network.KeepAlive (newKeepAliveRegistry)
 import Ouroboros.Network.Mux qualified as Mx
-import Ouroboros.Network.PeerSelection.Governor.Types
-           (makePublicPeerSelectionStateVar)
+import Ouroboros.Network.PeerSelection.Governor.Types (localRootAddrs,
+           makePublicPeerSelectionStateVar)
 import Ouroboros.Network.PeerSharing (newPeerSharingAPI, newPeerSharingRegistry,
            ps_POLICY_PEER_SHARE_MAX_PEERS, ps_POLICY_PEER_SHARE_STICKY_TIME)
 import Ouroboros.Network.Protocol.Handshake (Acceptable (..))
@@ -88,10 +89,12 @@ newNodeKernel rng ShelleyGenesis {sgMaxKESEvolutions} = do
   peerSharingRegistry <- newPeerSharingRegistry
 
   mempool <- Mempool.empty sigId
-  let (peerSharingRng, peerSelectionPolicyRng) = Random.splitGen rng
+  let (peerSharingRng, rng') = Random.splitGen rng
+      (peerSelectionPolicyRng, sigTierRng) = Random.splitGen rng'
   peerSelectionPolicyRngVar <- newTVarIO peerSelectionPolicyRng
   sigSharedTxStateVar <- newSharedTxStateVar emptySharedTxState
-  sigPeerRegistry <- newPeerTxRegistry
+  sigPeerRegistry <- newPeerTxRegistry sigTierRng
+    (flip Set.member . localRootAddrs <$> readTVar publicPeerSelectionStateVar)
   sigCountersVar <- newTxSubmissionCountersVar mempty
   (readinessVar,
     ocertCountersVar,
@@ -167,6 +170,7 @@ withNodeKernel :: forall crypto ntnAddr ntcAddr m a.
                   , MonadTime          m
                   , MonadTimer         m
                   , Ord ntnAddr
+                  , Hashable ntnAddr
                   )
                => DMQTracers crypto ntnAddr ntcAddr m
                -> Snocket m Cardano.NtoC.LocalSocket LocalAddress
@@ -206,6 +210,7 @@ withNodeKernel DMQTracers { sigSubmissionLogicTracer,
           $ \mempoolThread ->
     withAsync (txCountersThreadV2
                 Policy.sigDecisionPolicy
+                Policy.sigSubmissionConfig
                 sigCountersTracer
                 sigSubmissionLogicTracer
                 sigCountersVar

@@ -1,0 +1,28 @@
+[Unit]
+Description=Cardano Decentralized Message Queue node
+BindsTo=cardano-node.service
+After=cardano-node.service
+PartOf=cardano-node.service
+
+[Service]
+Type=exec
+User=dmq-node
+Group=dmq-node
+WorkingDirectory=/opt/cardano/dmq
+# Members of the dmq-node group can connect to the local DMQ socket.
+RuntimeDirectory=dmq-node
+RuntimeDirectoryMode=0750
+UMask=0007
+
+# In config.json, set IPv4 or IPv6, CardanoNodeSocket (e.g. /run/cardano-node.socket)
+# and the ShelleyGenesisFile for that Cardano network.
+ExecStart=dmq-node \
+    --configuration-file config.json \
+    --topology-file topology.json \
+    --local-socket %t/dmq-node/dmq-node.socket
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=cardano-node.service

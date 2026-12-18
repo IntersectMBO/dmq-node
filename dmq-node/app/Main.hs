@@ -63,6 +63,7 @@ import Ouroboros.Network.Diffusion qualified as Diffusion
 import Ouroboros.Network.PeerSelection.LedgerPeers.Type
 import Ouroboros.Network.PeerSelection.PeerSharing.Codec (decodeRemoteAddress,
            encodeRemoteAddress)
+import Ouroboros.Network.PeerSharing (psPublicPeerSelectionStateVar)
 import Ouroboros.Network.SizeInBytes
 import Ouroboros.Network.Snocket
 
@@ -194,7 +195,10 @@ runDMQ commandLineConfig = do
                      shelleyGenesis
                      psRng $ \nodeKernel -> do
         dmqDiffusionConfiguration <-
-          mkDiffusionConfiguration dmqConfig nt nodeKernel.stakePools.ledgerBigPeersVar
+          mkDiffusionConfiguration
+            dmqConfig nt
+            nodeKernel.peerSharingAPI.psPublicPeerSelectionStateVar
+            nodeKernel.stakePools.ledgerBigPeersVar
 
         let sigSize :: Sig StandardCrypto -> SizeInBytes
             sigSize = fromIntegral . BSL.length . sigRawBytes
