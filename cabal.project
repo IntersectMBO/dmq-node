@@ -119,6 +119,6 @@ source-repository-package
 source-repository-package
   type: git
   location: https://github.com/IntersectMBO/cardano-keys
-  tag: 112953f2468104dbdaaf18b6e26725e96a703d35
-  --sha256: sha256-Hbss8IDa9PlE6gyH1R3WcHFtYAol39ZwkfGZHfC2nlo=
+  tag: 547cbfa345fddd610fe4626d45395c86506be786
+  --sha256: sha256-KTtQrZpXvJ58YKr2HPQROV8SGPVVNrgOts7P4PKx0Rc=
   subdir: cardano-keys
