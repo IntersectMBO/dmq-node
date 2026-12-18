@@ -90,6 +90,8 @@ let
               "-L${lib.getLib static-libblst}/lib"
             ];
           };
+          # Haddock is not needed for the static build and fails to load shared libraries there.
+          doHaddock = lib.mkIf pkgs.stdenv.hostPlatform.isMusl false;
         }
       ];
     }
