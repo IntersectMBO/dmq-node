@@ -58,7 +58,7 @@ let
   devShells = rec {
     default = mkShell pkgs.dmq-node.args.compiler-nix-name;
     ghc967 = mkShell "ghc967";
-    # ghc9122 = mkShell "ghc9122";
+    # ghc9124 = mkShell "ghc9124";
   };
 
   flake = pkgs.dmq-node.flake { };
@@ -75,7 +75,7 @@ let
       inherit format;
     };
 
-  # Sub-groups in `flake.hydraJobs` are compiler variants (e.g. `ghc9122`) and
+  # Sub-groups in `flake.hydraJobs` are compiler variants (e.g. `ghc9124`) and
   # cross-compilation targets (e.g. `x86_64-unknown-linux-musl`).  They are
   # distinguished from native job categories (`packages`, `checks`, …) by
   # having nested attrsets as values rather than derivations.
@@ -94,7 +94,7 @@ let
   defaultHydraJobs =
     ciJobs
     # For each sub-group expose an `all` aggregate, e.g.:
-    #   nix build .\#hydraJobs.x86_64-linux.ghc9122-all
+    #   nix build .\#hydraJobs.x86_64-linux.ghc9124-all
     #   nix build .\#hydraJobs.x86_64-linux.x86_64-unknown-linux-musl-all
     // lib.mapAttrs
       (name: jobs: jobs // {

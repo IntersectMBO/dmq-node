@@ -9,7 +9,7 @@ let
 
   defaultCompiler = "ghc967";
   otherCompilers =
-    if onLinux then [ "ghc9122" ] else [ ];
+    if onLinux then [ "ghc9124" ] else [ ];
 
   forAllProjectPackages = cfg: args@{ config, lib, ... }: {
     options.packages = lib.genAttrs config.package-keys (_:
