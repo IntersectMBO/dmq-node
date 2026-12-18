@@ -129,7 +129,7 @@ library
     hashable >=1.0 && <1.6,
     io-classes:{io-classes, si-timers, strict-mvar, strict-stm} ^>=1.8.0.1,
     iproute ^>=1.7.15,
-    kes-agent:crypto >=1.4 && < 1.6,
+    kes-agent:crypto >=1.4 && <1.6,
     mmap,
     mtl,
     network ^>=3.2.7,
