@@ -23,6 +23,11 @@ index-state:
 packages:
   ./dmq-node
 
+constraints:
+  -- cardano-crypto-class 2.7 needs crypton 1.1, which moved to ram, but
+  -- cardano-crypto below 1.4 still builds against memory.
+  , cardano-crypto >=1.4
+
 tests: True
 benchmarks: True
 
