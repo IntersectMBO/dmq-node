@@ -16,15 +16,14 @@
 
   inputs = {
     haskell-nix = {
-      url = "github:input-output-hk/haskell.nix/77645ec92f1d019695f8bf291852a5c617138e3f";
-      # url = "github:input-output-hk/haskell.nix";
+      url = "github:ican-group/haskell.nix/dce9fb235b635754403e624fe1cbadc57200f3b2";
       inputs.hackage.follows = "hackage";
     };
 
     nixpkgs.follows = "haskell-nix/nixpkgs-unstable";
 
     hackage = {
-      url = "github:input-output-hk/hackage.nix";
+      url = "github:ican-group/hackage.nix";
       flake = false;
     };
 
