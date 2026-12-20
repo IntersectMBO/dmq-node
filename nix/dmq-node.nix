@@ -9,7 +9,7 @@ let
 
   defaultCompiler = "ghc967";
   otherCompilers =
-    if onLinux then [ "ghc9122" ] else [ ];
+    if onLinux then [ "ghc9124" ] else [ ];
 
   forAllProjectPackages = cfg: args@{ config, lib, ... }: {
     options.packages = lib.genAttrs config.package-keys (_:
@@ -90,6 +90,8 @@ let
               "-L${lib.getLib static-libblst}/lib"
             ];
           };
+          # Haddock is not needed for the static build and fails to load shared libraries there.
+          doHaddock = lib.mkIf pkgs.stdenv.hostPlatform.isMusl false;
         }
       ];
     }

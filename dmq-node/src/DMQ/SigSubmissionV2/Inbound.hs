@@ -19,8 +19,7 @@ import Data.Set qualified as Set
 import Data.Typeable (Typeable)
 
 import Control.Concurrent.Class.MonadSTM.Strict
-import Control.Monad (foldM, unless)
-import Control.Monad.Class.MonadAsync (MonadAsync (..))
+import Control.Monad (foldM, forM, unless)
 import Control.Monad.Class.MonadThrow
 import Control.Monad.Class.MonadTime.SI
 import Control.Monad.Class.MonadTimer.SI
@@ -34,17 +33,18 @@ import Ouroboros.Network.Protocol.TxSubmission2.Type (NumTxIdsToAck (..),
            NumTxIdsToReq (..))
 import Ouroboros.Network.RegisteredDelay qualified as RegisteredDelay
 import Ouroboros.Network.TxSubmission.Inbound.V2 (PeerTxAPI (..),
-           TxDecisionPolicy)
+           RegisteredDelay, TxDecisionPolicy)
 import Ouroboros.Network.TxSubmission.Inbound.V2.State qualified as State
-import Ouroboros.Network.TxSubmission.Inbound.V2.Types (PeerAction (..),
-           PeerPhase (..), PeerTxLocalState (..), ProcessedTxCount (..),
-           TraceTxSubmissionInbound (..), TxKey, TxSubmissionMempoolWriter (..),
-           TxSubmissionProtocolError (..), const_MAX_TX_SIZE_DISCREPANCY,
-           emptyPeerTxLocalState)
+import Ouroboros.Network.TxSubmission.Inbound.V2.Types (PeerTxLocalState (..),
+           ProcessedTxCount (..), ResolvedPeerAction (..),
+           TraceTxSubmissionInbound (..), TxIdRequest (..), TxKey,
+           TxSubmissionMempoolWriter (..), TxSubmissionProtocolError (..),
+           const_MAX_TX_SIZE_DISCREPANCY, emptyPeerTxLocalState)
 
 import DMQ.Diffusion.PeerSelection.PeerMetric (LocalPeerMetricState,
            ReportPeerMetric' (..), ReportPeerMetricI, SigMempoolResult (..))
 import DMQ.Diffusion.PeerSelection.PeerMetric qualified as PeerMetric
+import DMQ.Policy qualified as Policy
 import DMQ.Protocol.SigSubmissionV2.Inbound
 import DMQ.Protocol.SigSubmissionV2.Type (NumIdsAck (..), NumIdsReq (..),
            SizeInBytes)
@@ -56,8 +56,7 @@ import DMQ.SigSubmissionV2.Types
 --
 sigSubmissionInbound
   :: forall sigid sig idx m failure.
-     ( MonadAsync m
-     , MonadThrow m
+     ( MonadThrow m
      , MonadTimer m
      , Ord sigid
      , Show sigid
@@ -77,14 +76,14 @@ sigSubmissionInbound
     TxSubmissionMempoolWriter { txId, mempoolAddTxs }
     sigSize
     PeerTxAPI {
-      awaitSharedChange,
+      apiJitterSeed,
+      joinTiers,
+      awaitPark,
       runNextPeerAction,
       runNextPeerActionPipelined,
       applyReceivedTxIds,
       applyReceivedTxs,
-      applySubmittedTxs,
-      resolveTxRequest,
-      resolveBufferedTxs
+      applySubmittedTxs
     }
     ReportPeerMetric {
       reportSigIds,
@@ -92,18 +91,21 @@ sigSubmissionInbound
     }
     controlMessageSTM
     =
-    SigSubmissionInboundPipelined
-      (serverIdle emptyPeerTxLocalState PeerMetric.emptyLocalPeerMetricState)
+    SigSubmissionInboundPipelined $ do
+      joinTiers
+      serverIdle Nothing emptyPeerTxLocalState { peerJitterSeed = apiJitterSeed }
+                 PeerMetric.emptyLocalPeerMetricState
   where
     -- Entry point / reset state of the non-pipelined loop.  Called on start,
-    -- when the pipeline drains, and after an idle peer wakes up.
-    serverIdle :: PeerTxLocalState sig
+    -- when the pipeline drains, and with the held timer after a wake.
+    serverIdle :: Maybe (Time, RegisteredDelay m)
+               -> PeerTxLocalState sig
                -> LocalPeerMetricState sigid
                -> m (InboundStIdle Z sigid sig m ())
-    serverIdle peerState metricState = do
+    serverIdle held peerState metricState = do
       -- non-blocking check for termination
       atomically controlMessageSTM >>= \case
-        Terminate -> pure (SendMsgDone (return ()))
+        Terminate -> leavePark held done
         _         -> do
           now <- getMonotonicTime
           -- when the pipeline fully drained, emit the body-download episode
@@ -119,43 +121,49 @@ sigSubmissionInbound
             runNextPeerAction now mDownloadTime
               (State.drainPeerScore policy now peerState')
           case peerAction of
-            PeerDoNothing generation mDelay -> do
-              -- An Active->Idle transition means this peer has just become
-              -- eligible for actions it could not take before (e.g. claiming
-              -- expired leases as an idle claimant). Re-run the scheduler
-              -- immediately rather than parking on a wake condition that may
-              -- not fire.
-              let cameToIdle = peerPhase peerState'  /= PeerIdle
-                            && peerPhase peerState'' == PeerIdle
-              if cameToIdle
-                then serverIdle peerState'' metricState
-                else do
-                  mRegisteredDelay <- traverse RegisteredDelay.new mDelay
-                  timeoutWithControlMessage controlMessageSTM (awaitSharedChange generation mRegisteredDelay) >>= \case
-                     Nothing -> pure (SendMsgDone (return ()))
-                     Just {} -> serverIdle peerState'' metricState
-            PeerSubmitTxs txKeys ->
-              submitBufferedSigs txKeys peerState'' metricState serverIdle
-            PeerRequestTxs txKeys ->
-              requestSigBodies Zero txKeys peerState'' metricState
-            PeerRequestTxIds txIdsToAck txIdsToReq ->
+            ResolvedDoNothing mDelay counter seen -> do
+              timer <- parkTimer held ((`addTime` now) <$> mDelay)
+              wake <- timeoutWithControlMessage controlMessageSTM
+                        (awaitPark counter seen (snd <$> timer) (peerTier peerState''))
+              case wake of
+                Nothing -> leavePark timer done
+                Just () -> serverIdle timer peerState'' metricState
+            ResolvedSubmitTxs bufferedSigs -> leavePark held $
+              submitBufferedSigs bufferedSigs peerState'' metricState (serverIdle Nothing)
+            ResolvedRequestTxs sigsToRequest -> leavePark held $
+              requestSigBodies Zero sigsToRequest peerState'' metricState
+            ResolvedRequestTxIds txIdsToAck txIdsToReq -> leavePark held $
               serverReqSigIds Zero txIdsToAck txIdsToReq peerState'' metricState
+      where
+        done = pure (SendMsgDone (pure ()))
+
+    leavePark :: Maybe (Time, RegisteredDelay m) -> m a -> m a
+    leavePark held next = mapM_ (RegisteredDelay.cancel . snd) held >> next
+
+    -- A counter or tier change can wake the peer before its deadline.
+    -- Keep its timer if the next decision has the same absolute deadline.
+    parkTimer :: Maybe (Time, RegisteredDelay m)
+              -> Maybe Time
+              -> m (Maybe (Time, RegisteredDelay m))
+    parkTimer held deadline = case (held, deadline) of
+      (Just (old, _), Just new) | old == new -> pure held
+      _ -> leavePark held $ forM deadline $ \expiry -> do
+        now <- getMonotonicTime
+        timer <- RegisteredDelay.new (expiry `diffTime` now)
+        pure (expiry, timer)
 
     -- Submit buffered sig bodies to the mempool, feed the announciness metric,
     -- and continue with @k@.
     submitBufferedSigs :: forall (n :: N).
-                          [TxKey]
+                          [(TxKey, sigid, sig)]
                        -> PeerTxLocalState sig
                        -> LocalPeerMetricState sigid
                        -> (PeerTxLocalState sig -> LocalPeerMetricState sigid
                            -> m (InboundStIdle n sigid sig m ()))
                        -> m (InboundStIdle n sigid sig m ())
-    submitBufferedSigs txKeys peerState metricState k = do
-      bufferedSigs <- resolveBufferedTxs peerState txKeys
-
+    submitBufferedSigs bufferedSigs peerState metricState k = do
       start <- getMonotonicTime
-      let submitted = [ (txKey, sigid') | (txKey, sigid', _) <- bufferedSigs ]
-          toSubmit  = [ sig | (_, _, sig) <- bufferedSigs ]
+      let toSubmit = [ sig | (_, _, sig) <- bufferedSigs ]
       (acceptedSigIds, rejectedSigs) <- if null toSubmit
                                            then pure ([], [])
                                            else mempoolAddTxs toSubmit
@@ -163,15 +171,16 @@ sigSubmissionInbound
 
       -- 'mempoolAddTxs' partitions the batch into accepted/rejected; map each
       -- verdict's sigids back to our 'TxKey's via the submitted batch.
-      let submittedKeyOf   = Map.fromList [ (sigid', txKey) | (txKey, sigid') <- submitted ]
-          resolvedKeys     = mapMaybe (`Map.lookup` submittedKeyOf) acceptedSigIds
+      let submittedKeyOf   = Map.fromList [ (sigid', txKey) | (txKey, sigid', _) <- bufferedSigs ]
+          acceptedKeys     = [ (key, sigid') | sigid' <- acceptedSigIds
+                                             , Just key <- [Map.lookup sigid' submittedKeyOf] ]
           rejectedKeys     = mapMaybe ((`Map.lookup` submittedKeyOf) . fst) rejectedSigs
           rejectedForTrace = fmap fst rejectedSigs
           acceptedCount    = length acceptedSigIds
           rejectedCount    = length rejectedSigs
           delta            = end `diffTime` start
 
-      peerState' <- applySubmittedTxs end delta resolvedKeys rejectedKeys
+      peerState' <- applySubmittedTxs end delta acceptedKeys rejectedKeys
                                       peerState
       let (score, peerState'') =
             State.applyPeerEvents policy end acceptedCount rejectedCount peerState'
@@ -199,12 +208,11 @@ sigSubmissionInbound
     -- Send a pipelined request for sig bodies.
     requestSigBodies :: forall (n :: N).
                         Nat n
-                     -> [TxKey]
+                     -> Map.Map sigid SizeInBytes
                      -> PeerTxLocalState sig
                      -> LocalPeerMetricState sigid
                      -> m (InboundStIdle n sigid sig m ())
-    requestSigBodies n txKeys peerState metricState = do
-      sigsToRequest <- resolveTxRequest peerState txKeys
+    requestSigBodies n sigsToRequest peerState metricState = do
       traceWith tracer (TraceTxInboundRequestTxs (Map.keys sigsToRequest))
 
       -- Record the start of the download episode on the first outstanding
@@ -223,7 +231,7 @@ sigSubmissionInbound
                          -> PeerTxLocalState sig
                          -> LocalPeerMetricState sigid
                          -> m (InboundStIdle n sigid sig m ())
-    continueAfterReplies Zero peerState metricState = serverIdle peerState metricState
+    continueAfterReplies Zero peerState metricState = serverIdle Nothing peerState metricState
     continueAfterReplies n@Succ{} peerState metricState =
       pipelinedDispatch n peerState metricState
 
@@ -245,13 +253,13 @@ sigSubmissionInbound
       (peerAction, peerState') <-
         runNextPeerActionPipelined now (State.drainPeerScore policy now peerState)
       case peerAction of
-        PeerSubmitTxs txKeys ->
-          submitBufferedSigs txKeys peerState' metricState (continueAfterReplies n)
-        PeerRequestTxs txKeys ->
-          requestSigBodies n txKeys peerState' metricState
-        PeerRequestTxIds txIdsToAck txIdsToReq ->
+        ResolvedSubmitTxs bufferedSigs ->
+          submitBufferedSigs bufferedSigs peerState' metricState (continueAfterReplies n)
+        ResolvedRequestTxs sigsToRequest ->
+          requestSigBodies n sigsToRequest peerState' metricState
+        ResolvedRequestTxIds txIdsToAck txIdsToReq ->
           serverReqSigIds n txIdsToAck txIdsToReq peerState' metricState
-        PeerDoNothing{} ->
+        ResolvedDoNothing{} ->
           pure $ handleReplies n peerState' metricState
 
     -- Construct and send a sigid request (blocking or pipelined).
@@ -264,41 +272,39 @@ sigSubmissionInbound
                     -> m (InboundStIdle n sigid sig m ())
     -- nothing to ack or request: back to idle
     serverReqSigIds Zero 0 0 peerState metricState =
-      serverIdle peerState metricState
+      serverIdle Nothing peerState metricState
 
     -- nothing to do but pipeline not empty: drain remaining replies
     serverReqSigIds n@Succ{} 0 0 peerState metricState =
       pure $ handleReplies n peerState metricState
 
     -- non-pipelined; may send a blocking request
-    serverReqSigIds Zero txIdsToAck txIdsToReq peerState metricState =
-      if StrictSeq.null (peerUnacknowledgedTxIds peerState)
-        then do
-          sendTime <- getMonotonicTime
-          pure $ SendMsgRequestSigIdsBlocking
-                   (NumIdsAck (getNumTxIdsToAck txIdsToAck))
-                   (NumIdsReq (getNumTxIdsToReq txIdsToReq))
-                   (\sigids -> do
-                       now <- getMonotonicTime
-                       unless (length sigids <= fromIntegral txIdsToReq) $
-                         throwIO ProtocolErrorSigIdsNotRequested
-                       let metricState' = reportSigIds (fst <$> sigids) now metricState
-                       peerState' <- applyReceivedTxIds now
-                                       (Just (now `diffTime` sendTime))
-                                       txIdsToReq sigids peerState
-                       serverIdle peerState' metricState')
-        else do
-          pure $ SendMsgRequestSigIdsPipelined
-                   (NumIdsAck (getNumTxIdsToAck txIdsToAck))
-                   (NumIdsReq (getNumTxIdsToReq txIdsToReq))
-                   (pure $ handleReplies (Succ Zero) peerState metricState)
+    serverReqSigIds Zero txIdsToAck txIdsToReq peerState metricState
+      | StrictSeq.null (peerUnacknowledgedTxIds peerState) = do
+        sendTime <- getMonotonicTime
+        pure $ SendMsgRequestSigIdsBlocking
+                 (NumIdsAck (getNumTxIdsToAck txIdsToAck))
+                 (NumIdsReq (getNumTxIdsToReq txIdsToReq))
+                 (\sigids -> do
+                     now <- getMonotonicTime
+                     checkReceivedSigIds txIdsToReq sigids
+                     let metricState' = reportSigIds (fst <$> sigids) now metricState
+                     peerState' <- applyReceivedTxIds now
+                                     (Just (now `diffTime` sendTime))
+                                     txIdsToReq sigids peerState
+                     serverIdle Nothing peerState' metricState')
 
-    -- pipelined request at depth > 0
-    serverReqSigIds n@Succ{} txIdsToAck txIdsToReq peerState metricState = do
+    serverReqSigIds n txIdsToAck txIdsToReq peerState metricState =
       pure $ SendMsgRequestSigIdsPipelined
                (NumIdsAck (getNumTxIdsToAck txIdsToAck))
                (NumIdsReq (getNumTxIdsToReq txIdsToReq))
-               (pure $ handleReplies (Succ n) peerState metricState)
+               (do -- Measure the slow tier's wait from the actual send.
+                   peerState' <- case peerTxIdRequests peerState of
+                     _ StrictSeq.:|> TxIdsOnSlow wait -> do
+                       sent <- getMonotonicTime
+                       pure $! peerState { peerSlowGate = Just $! addTime wait sent }
+                     _ -> pure peerState
+                   pure $ handleReplies (Succ n) peerState' metricState)
 
     -- Prepare to collect a single pipelined reply.
     handleReplies :: forall (n :: N).
@@ -318,15 +324,12 @@ sigSubmissionInbound
                 -> m (InboundStIdle n sigid sig m ())
     handleReply n peerState metricState = \case
       CollectSigIds sigIdsToReq sigids -> do
-        unless (length sigids <= fromIntegral (getNumIdsReq sigIdsToReq)) $
-          throwIO ProtocolErrorSigIdsNotRequested
+        let numIdsToReq = NumTxIdsToReq (getNumIdsReq sigIdsToReq)
+        checkReceivedSigIds numIdsToReq sigids
         now <- getMonotonicTime
         let metricState' = reportSigIds (fst <$> sigids) now metricState
         peerState' <-
-          applyReceivedTxIds now
-            Nothing
-            (NumTxIdsToReq (getNumIdsReq sigIdsToReq))
-            sigids peerState
+          applyReceivedTxIds now Nothing numIdsToReq sigids peerState
         continueAfterReplies n peerState' metricState'
 
       CollectSigs requested sigs -> do
@@ -362,6 +365,16 @@ sigSubmissionInbound
           foldM (\st sigid -> reportSig st (Identity (sigid, SigRejected)))
                 metricState (Set.toList notReceived)
         continueAfterReplies n peerState'' metricState'
+
+    checkReceivedSigIds :: NumTxIdsToReq
+                        -> [(sigid, SizeInBytes)]
+                        -> m ()
+    checkReceivedSigIds requested sigids = do
+      unless (length sigids <= fromIntegral requested) $
+        throwIO ProtocolErrorSigIdsNotRequested
+      let oversized = filter ((> Policy.maxSigSize) . snd) sigids
+      unless (null oversized) $
+        throwIO (ProtocolErrorSigSizeTooLarge oversized)
 
     -- Sigs whose received size does not match the advertised size (within a
     -- fuzzy tolerance).

@@ -24,8 +24,10 @@ import Ouroboros.Network.Protocol.Handshake (Acceptable (acceptableVersion),
            simpleSingletonVersions)
 import Ouroboros.Network.Protocol.Handshake.Client (handshakeClientPeer)
 import Ouroboros.Network.Protocol.Handshake.Server (handshakeServerPeer)
+import Ouroboros.Network.TxSubmission.Inbound.V2.Policy (saneTxDecisionPolicy)
 
 import DMQ.NodeToNode
+import DMQ.Policy (sigDecisionPolicy, sigSubmissionConfig)
 import Test.DMQ.NodeToNode.SigSubmission qualified as SigSubmission
 
 import Test.QuickCheck
@@ -38,6 +40,7 @@ tests = testGroup "DMQ.Network.NodeToNode"
     [ testProperty "nodeToNodeVersionCodec"  prop_nodeToNodeVersionCodec
     , testProperty "nodeToNodeCodecCBORTerm" prop_nodeToNodeCodec
     , testProperty "mini-protocol ingress limits" prop_nodeToNodeIngressLimits
+    , testProperty "signature submission limits" prop_sigSubmissionLimits
     , testProperty "negotiates the highest common version" prop_handshake
     , SigSubmission.tests
     ]
@@ -94,6 +97,13 @@ prop_nodeToNodeCodec ntnVersion ntnData =
       decodeTerm (encodeTerm ntnData) == Right ntnData
     where
       CodecCBORTerm { encodeTerm, decodeTerm } = nodeToNodeCodecCBORTerm ntnVersion
+
+
+prop_sigSubmissionLimits :: Property
+prop_sigSubmissionLimits = once $
+    case saneTxDecisionPolicy sigDecisionPolicy sigSubmissionConfig of
+      Left err -> counterexample (show err) False
+      Right () -> property True
 
 
 -- | TODO: this test should generate requests that fill allowed pipelining

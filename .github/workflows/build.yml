@@ -19,7 +19,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ghc: ["9.6", "9.12", "9.14"]
+        # GHC 9.14.2 ships containers 0.8.1. Unpin once nonempty-containers supports it.
+        # https://github.com/mstksg/nonempty-containers/pull/25
+        ghc: ["9.6", "9.12", "9.14.1"]
         os: [ubuntu-latest]
 
     defaults:

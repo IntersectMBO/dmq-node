@@ -19,6 +19,7 @@ import Network.TypedProtocol.Core (IsPipelined (NonPipelined),
 import Network.TypedProtocol.Peer (Peer)
 
 import DMQ.NodeToNode.Version (NodeToNodeVersion (..))
+import DMQ.Policy (sigSubmissionConfig)
 import DMQ.Protocol.SigSubmissionV2.Outbound
 import DMQ.Protocol.SigSubmissionV2.Type qualified as V2
 import DMQ.SigSubmissionV2.Outbound (TraceSigSubmissionOutbound,
@@ -28,9 +29,10 @@ import Ouroboros.Network.ControlMessage (ControlMessageSTM)
 import Ouroboros.Network.Protocol.TxSubmission2.Client qualified as V1
 import Ouroboros.Network.Protocol.TxSubmission2.Type qualified as V1
 import Ouroboros.Network.SizeInBytes (SizeInBytes)
+import Ouroboros.Network.TxSubmission.Inbound.V2 (TxSubmissionConfig (..))
 import Ouroboros.Network.TxSubmission.Mempool.Reader
 import Ouroboros.Network.TxSubmission.Outbound (TraceTxSubmissionOutbound,
-           txSubmissionOutbound)
+           TxOutboundVersion (TxOutboundV_1), txSubmissionOutbound)
 
 outboundV1
   :: forall m idx sigId sig pool.
@@ -47,9 +49,11 @@ outboundV1 delay poolOf tracer maxUnacked reader controlMessage =
         (paced, acknowledge) <- newPacedReader delay poolOf reader
         V1.runTxSubmissionClient (paceLegacyClient acknowledge (client paced))
   where
+    config = sigSubmissionConfig { maxNumUnacknowledgedTxIds = maxUnacked }
+
     client :: Ord i => TxSubmissionMempoolReader sigId sig i m
            -> V1.TxSubmissionClient sigId sig m ()
-    client r = txSubmissionOutbound tracer maxUnacked r NodeToNodeV_1 controlMessage
+    client r = txSubmissionOutbound tracer config r TxOutboundV_1 controlMessage
 
 -- | V2 and V3 share the SigSubmissionV2 wire protocol. Only V3 peers can
 -- receive bursts. Both inbound protocols use the same validating writer.

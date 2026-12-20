@@ -2,6 +2,7 @@
 
 module DMQ.Policy
   ( sigDecisionPolicy
+  , sigSubmissionConfig
   , sigSubmissionProtocolLimits
   , keepAliveProtocolLimits
   , peerSharingProtocolLimits
@@ -76,15 +77,15 @@ defaultValidationCfg = ValidationCfg {
   }
 
 
--- | Maximum numbers signatures in-flight per peer.
+-- | Maximum number of signature IDs requested in one message.
 --
 -- NOTE: it is used by:
--- * `sigDecisionPolicy`
+-- * `sigSubmissionConfig` and `sigDecisionPolicy`
 -- * `byteLimitsSigSubmission`,
 -- * `byteLimitsSigSubmissionV2`, and
 -- * `sigSubmissionProtocolLimits`
 --
--- NOTE: Since `maxSigsInflight` or `maxSigSize` are used by the codec size
+-- NOTE: Since `maxSigIdsInflight` and `maxSigSize` are used by the codec size
 -- limits and ingress limit, changes might require a new `node-to-node`
 -- protocol version.
 --
@@ -92,10 +93,17 @@ defaultValidationCfg = ValidationCfg {
 maxSigIdsInflight :: NumTxIdsToReq
 maxSigIdsInflight = 33
 
+-- | All DMQ node-to-node versions share a window of 132 unacknowledged IDs.
+sigSubmissionConfig :: TxSubmissionConfig
+sigSubmissionConfig = TxSubmissionConfig {
+    maxNumTxIdsToRequest      = maxSigIdsInflight,
+    maxNumUnacknowledgedTxIds = 4 * fromIntegral maxSigIdsInflight
+  }
+
 -- | The `TxDecisionPolicy` used by `SigSubmission`.
 --
--- * `maxUnacknowledgedTxIds` is 4 times `maxSigsInflight` (@132@).
--- * `txsSizeInflightPerPeer` is `maxSigSize * maxSigsInflight` (@92.4kB@).
+-- * The per-peer and per-batch byte limits are
+--   `maxSigSize * maxSigIdsInflight` (@92.4kB@).
 -- * By default there are 25 hot peers, so at most
 --   @
 --    25 * txsSizeInflightPerPeer
@@ -104,9 +112,8 @@ maxSigIdsInflight = 33
 --
 sigDecisionPolicy :: TxDecisionPolicy
 sigDecisionPolicy = TxDecisionPolicy {
-    maxNumTxIdsToRequest           = maxSigIdsInflight,
-    maxUnacknowledgedTxIds         = 4 * maxSigIdsInflight,
-    txsSizeInflightPerPeer         = maxSigSize * fromIntegral maxSigIdsInflight,
+    txsSizeInflightPerPeer         = sigBytesInflight,
+    txsSizePerBatch                = sigBytesInflight,
     maxOutstandingTxBatchesPerPeer = 4,
     txInflightMultiplicity         = 1,
     bufferedTxsMinLifetime         = 0,
@@ -116,8 +123,16 @@ sigDecisionPolicy = TxDecisionPolicy {
     interTxSpace                   = 0.250,
     inflightTimeout                = 0.600,
     maxPeerClaimDelay              = 0.250,
-    disablePipelinedTxIdRequests   = False
+    -- Use the fetch tiers from ouroboros-network's default decision policy.
+    txFastPeers                    = 20,
+    txSlowCadence                  = 0.500,
+    txSlowJitter                   = 0.2,
+    txTierRotation                 = 293,
+    txSourceCount                  = 10,
+    txSourceWindow                 = 10
   }
+  where
+    sigBytesInflight = maxSigSize * fromIntegral maxSigIdsInflight
 
 
 

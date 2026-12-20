@@ -67,7 +67,7 @@ import Ouroboros.Network.DiffusionMode
 import Ouroboros.Network.Magic (NetworkMagic (..))
 import Ouroboros.Network.OrphanInstances ()
 import Ouroboros.Network.PeerSelection.Governor.Types
-           (PeerSelectionTargets (..), makePublicPeerSelectionStateVar)
+           (PeerSelectionTargets (..), PublicPeerSelectionState)
 import Ouroboros.Network.PeerSelection.LedgerPeers.Type
            (LedgerPeerSnapshot (..), LedgerPeersKind (..))
 import Ouroboros.Network.PeerSelection.PeerSharing (PeerSharing (..))
@@ -361,6 +361,7 @@ readConfigurationFileOrError nc =
 mkDiffusionConfiguration
   :: Configuration
   -> NetworkTopology NoExtraConfig NoExtraFlags
+  -> StrictTVar IO (PublicPeerSelectionState RemoteAddress)
   -> StrictTVar IO (Maybe (LedgerPeerSnapshot BigLedgerPeers))
   -> IO (Diffusion.Configuration NoExtraFlags IO ntnFd RemoteAddress ntcFd LocalAddress)
 mkDiffusionConfiguration
@@ -385,6 +386,7 @@ mkDiffusionConfiguration
   nt@NetworkTopology {
     useLedgerPeers
   }
+  publicPeerSelectionVar
   ledgerBigPeersVar = do
     case (ipv4, ipv6) of
       (Nothing, Nothing) ->
@@ -406,8 +408,6 @@ mkDiffusionConfiguration
                             (Just (show ipv6'))
                             (Just (show portNumber))
         Nothing -> return Nothing
-
-    publicPeerSelectionVar <- makePublicPeerSelectionStateVar
 
     let (localRoots, publicRoots) = producerAddresses nt
     localRootsVar   <- newTVarIO localRoots

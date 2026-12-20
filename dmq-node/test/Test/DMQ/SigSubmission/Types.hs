@@ -35,20 +35,32 @@ import Data.Map.Strict qualified as Map
 import Network.TypedProtocol.Codec
 
 import Ouroboros.Network.Protocol.TxSubmission2.Type
-import Ouroboros.Network.TxSubmission.Inbound.V2 (SharedTxState,
-           TxDecisionPolicy)
+import Ouroboros.Network.TxSubmission.Inbound.V2
 
+import DMQ.Policy qualified as Policy
 import DMQ.Protocol.SigSubmissionV2.Codec (codecSigSubmissionV2)
 import DMQ.Protocol.SigSubmissionV2.Type (SigSubmissionV2)
 
 import Test.Ouroboros.Network.TxSubmission.TxLogic (ArbTxDecisionPolicy (..))
-import Test.Ouroboros.Network.TxSubmission.Types (Tx (..), TxId)
+import Test.Ouroboros.Network.TxSubmission.Types (ArbTxSubmissionConfig (..),
+           Tx (..), TxId)
 import Test.Ouroboros.Network.Utils (SmallDelay)
 import Test.QuickCheck
 
 
 data TestVersion = TestVersion
   deriving (Eq, Ord, Bounded, Enum, Show)
+
+
+genSig :: Gen (Tx TxId)
+genSig = do
+  sigId <- arbitrary
+  size <- genSize
+  advertised <- frequency [(9, pure size), (1, genSize)]
+  valid <- frequency [(3, pure True), (1, pure False)]
+  pure (Tx sigId size advertised valid Nothing)
+  where
+    genSize = chooseEnum (0, Policy.maxSigSize)
 
 
 newtype WellSizedSig = WellSizedSig { getSig :: Tx TxId }
@@ -60,7 +72,7 @@ fixupWellSizedTx tx@Tx { getTxSize } = tx { getTxAdvSize = getTxSize }
 instance Arbitrary WellSizedSig where
   arbitrary =  WellSizedSig
             .  fixupWellSizedTx
-           <$> arbitrary
+           <$> genSig
   shrink = map (WellSizedSig . fixupWellSizedTx)
          . shrink
          . getSig
@@ -102,11 +114,13 @@ data SigSubmissionState =
                          -- 'timeLimitsTxSubmission2' will kick in.
                          )
     , decisionPolicy :: TxDecisionPolicy
+    , submissionConfig :: TxSubmissionConfig
   } deriving (Show)
 
 instance Arbitrary SigSubmissionState where
   arbitrary = do
     ArbTxDecisionPolicy decisionPolicy <- arbitrary
+    ArbTxSubmissionConfig submissionConfig <- arbitrary
     peersN <- choose (1, 10)
     txsN <- frequency [ (1, choose (1, 10))
                       , (2, choose (10, 20))
@@ -116,12 +130,13 @@ instance Arbitrary SigSubmissionState where
     -- NOTE: using sortOn would forces tx-decision logic to download txs in the
     -- order of unacknowledgedTxIds.  This could be useful to get better
     -- properties when wrongly sized txs are present.
-    txs <- divvy txsN . nubBy (on (==) getTxId) {- . List.sortOn getTxId -} <$> vectorOf (peersN * txsN) arbitrary
+    txs <- divvy txsN . nubBy (on (==) getTxId) {- . List.sortOn getTxId -} <$> vectorOf (peersN * txsN) genSig
     peers <- vectorOf peersN arbitrary
     peersState <- zipWith (\a (b, c) -> (a, b, c)) txs
               <$> vectorOf peersN arbitrary
     return SigSubmissionState  { peerMap = Map.fromList (zip peers peersState),
-                                 decisionPolicy
+                                 decisionPolicy,
+                                 submissionConfig
                                }
     where
       -- | Split a list into sub list of at most `n` elements.
@@ -130,12 +145,13 @@ instance Arbitrary SigSubmissionState where
       divvy _ [] = []
       divvy n as = take n as : divvy n (drop n as)
 
-  shrink SigSubmissionState { peerMap, decisionPolicy } =
-    SigSubmissionState
-      <$> shrinkMapBy Map.fromList Map.toList (shrinkList shrink) peerMap
-      <*> [ policy
-          | ArbTxDecisionPolicy policy <- shrink (ArbTxDecisionPolicy decisionPolicy)
-          ]
+  shrink st@SigSubmissionState { peerMap, decisionPolicy, submissionConfig } =
+       [ st { peerMap = peers }
+       | peers <- shrinkMapBy Map.fromList Map.toList (shrinkList shrink) peerMap ]
+    ++ [ st { decisionPolicy = policy }
+       | ArbTxDecisionPolicy policy <- shrink (ArbTxDecisionPolicy decisionPolicy) ]
+    ++ [ st { submissionConfig = config }
+       | ArbTxSubmissionConfig config <- shrink (ArbTxSubmissionConfig submissionConfig) ]
 
 newtype SigStateTrace peeraddr sigid =
     SigStateTrace (SharedTxState peeraddr sigid)
